@@ -15,16 +15,19 @@
 #include "IO.h"
 #include "IOStream.h"
 #include "Logging.h"
+#include "MathUtils.h"
 #include "OceanState.h"
 #include "TimeStepper.h"
 #include "VertAdv.h"
 #include "VertCoord.h"
 #include "VertMix.h"
+#include "operators/TimeMeanOp.h"
 
 #include <cmath>
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
@@ -314,7 +317,7 @@ void expectedStats(const WeightedVisitor &Visit, MPI_Comm Comm, Real &Mean,
       if (Wt > 0)
          SumWDev += Wt * (X - Mean) * (X - Mean);
    });
-   StdDev = std::sqrt(globalSum(SumWDev, Comm) / W);
+   StdDev = Math::sqrt(globalSum(SumWDev, Comm) / W);
 }
 
 //------------------------------------------------------------------------------
@@ -322,8 +325,8 @@ void expectedStats(const WeightedVisitor &Visit, MPI_Comm Comm, Real &Mean,
 // tolerance
 bool checkClose(const std::string &TestName, Real Computed, Real Expected,
                 Real RelTol) {
-   Real Scale  = std::max(std::abs(Expected), static_cast<Real>(1));
-   bool Passed = std::abs(Computed - Expected) <= RelTol * Scale;
+   Real Scale  = Math::max(Math::abs(Expected), static_cast<Real>(1));
+   bool Passed = Math::abs(Computed - Expected) <= RelTol * Scale;
    reportTest(TestName, Passed);
    if (!Passed)
       LOG_ERROR("  Expected: {}, Got: {}", Expected, Computed);
@@ -467,7 +470,7 @@ void testSpatialMaxOpType(const std::string &TypeName, const MachEnv *Env,
    Real ExpectedMaxReal = static_cast<Real>(ExpectedMax);
 
    // Verify
-   bool Passed = (std::abs(ComputedMax - ExpectedMaxReal) <=
+   bool Passed = (Math::abs(ComputedMax - ExpectedMaxReal) <=
                   static_cast<Real>(Helper::getTolerance()));
    reportTest("SpatialMaxOp: " + TypeName, Passed);
    checkOutputMetadata("SpatialMaxOp: " + TypeName, FieldName + "_SpatialMax",
@@ -546,7 +549,7 @@ void testSpatialMinOpType(const std::string &TypeName, const MachEnv *Env,
    Real ExpectedMinReal = static_cast<Real>(ExpectedMin);
 
    // Verify
-   bool Passed = (std::abs(ComputedMin - ExpectedMinReal) <=
+   bool Passed = (Math::abs(ComputedMin - ExpectedMinReal) <=
                   static_cast<Real>(Helper::getTolerance()));
    reportTest("SpatialMinOp: " + TypeName, Passed);
    checkOutputMetadata("SpatialMinOp: " + TypeName, FieldName + "_SpatialMin",
@@ -864,7 +867,7 @@ void testTimeMeanOpType(const std::string &TypeName, const MachEnv *Env,
 
       for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
          Real ComputedValue = ResultHost(i);
-         if (std::abs(ComputedValue - ExpectedMean) >
+         if (Math::abs(ComputedValue - ExpectedMean) >
              static_cast<Real>(Helper::getTolerance())) {
             Passed = false;
             LOG_ERROR("  At index {}: Expected {}, Got {}", i, ExpectedMean,
@@ -886,7 +889,7 @@ void testTimeMeanOpType(const std::string &TypeName, const MachEnv *Env,
             Real ComputedValue = ResultHost(i, j);
             bool Active        = (j >= KMin && j <= KMax);
             Real Expected      = Active ? ExpectedMean : FillValueReal;
-            if (std::abs(ComputedValue - Expected) >
+            if (Math::abs(ComputedValue - Expected) >
                 static_cast<Real>(Helper::getTolerance())) {
                Passed = false;
                LOG_ERROR("  At index ({}, {}) [active={}]: Expected {}, Got {}",
@@ -909,7 +912,7 @@ void testTimeMeanOpType(const std::string &TypeName, const MachEnv *Env,
                Real ComputedValue = ResultHost(i, j, k);
                bool Active        = (k >= KMin && k <= KMax);
                Real Expected      = Active ? ExpectedMean : FillValueReal;
-               if (std::abs(ComputedValue - Expected) >
+               if (Math::abs(ComputedValue - Expected) >
                    static_cast<Real>(Helper::getTolerance())) {
                   Passed = false;
                   LOG_ERROR("  At index ({}, {}, {}) [active={}]: Expected {}, "
@@ -998,7 +1001,7 @@ void testTimeMeanOpInterfaceField(const MachEnv *Env, const HorzMesh *Mesh,
          const bool Active   = (K >= KMin && K <= KMax);
          const Real Expected = Active ? ExpectedMean : FillValueReal;
          const Real Actual   = ResultHost(ICell, K);
-         if (std::abs(Actual - Expected) > 1.0e-8) {
+         if (Math::abs(Actual - Expected) > 1.0e-8) {
             Passed = false;
             LOG_ERROR("  Interface field at ({}, {}) [active={}]: Expected {}, "
                       "Got {}",
@@ -1243,10 +1246,10 @@ void testDerivedUnits(const MachEnv *Env, const HorzMesh *Mesh,
 
    std::vector<std::string> DimNames = {"NCells"};
    auto createUnitsField             = [&](const std::string &Name,
-                               const std::string &Units,
-                               const std::string &StdName) {
+                                           const std::string &Units,
+                                           const std::string &StdName) {
       auto NewField = Field::create(Name, "Derived units test field", Units,
-                                                StdName, -1.0e30, 1.0e30, 1, DimNames);
+                                    StdName, -1.0e30, 1.0e30, 1, DimNames);
       Array1DReal Data(Name + "_data", Mesh->NCellsSize);
       NewField->attachData<Array1DReal>(Data);
    };
@@ -1635,6 +1638,442 @@ void testTimeMeanOpSamplingPerDay(const MachEnv *Env, const HorzMesh *Mesh,
 }
 
 //------------------------------------------------------------------------------
+// Mass-weighted TimeMeanOp tests
+//------------------------------------------------------------------------------
+
+//------------------------------------------------------------------------------
+// Drives the pseudo-thickness of the default ocean state through a sequence
+// of samples, scaling each active layer by a factor that varies with the
+// step, cell and layer so that the weights of every entity change over the
+// period, and restores the original pseudo-thickness when done
+struct ThicknessDriver {
+   const VertCoord *VCoord;
+   Array2DReal Thick;
+   HostArray2DReal ThickOrig;
+
+   explicit ThicknessDriver(const VertCoord *InVCoord) : VCoord(InVCoord) {
+      auto State = OceanState::getDefault();
+      Thick      = Field::get(State->PseudoThicknessFldName)
+                       ->getDataArray<Array2DReal>();
+      // A fresh host array, since a host mirror aliases the device array
+      // on a CPU build and would change with it
+      ThickOrig = HostArray2DReal("ThicknessDriverOrig", Thick.extent(0),
+                                  Thick.extent(1));
+      deepCopy(ThickOrig, Thick);
+   }
+
+   // Pseudo-thickness of an active cell layer at a step
+   Real at(int Step, I4 ICell, I4 K) const {
+      return ThickOrig(ICell, K) *
+             (1.0_Real +
+              0.5_Real * static_cast<Real>(Step * ((ICell + K) % 3)));
+   }
+
+   // Sets the pseudo-thickness of the active layers for a step
+   void set(int Step) {
+      auto ThickH = createHostMirrorCopy(Thick);
+      for (I4 ICell = 0; ICell < Thick.extent_int(0); ++ICell)
+         for (I4 K = VCoord->MinLayerCellH(ICell);
+              K <= VCoord->MaxLayerCellH(ICell); ++K)
+            ThickH(ICell, K) = at(Step, ICell, K);
+      deepCopy(Thick, ThickH);
+   }
+
+   void restore() { deepCopy(Thick, ThickOrig); }
+};
+
+//------------------------------------------------------------------------------
+// Creates a 2D Real test field and returns its device array
+Array2DReal createWeightedTestField(const std::string &FieldName,
+                                    const std::string &HorizDim,
+                                    const std::string &VertDim, I4 NEntities,
+                                    I4 NVert) {
+   auto TestField =
+       Field::create(FieldName, "Weighted time mean test field", TestUnits,
+                     TestStdName, -1.0e30, 1.0e30, 2, {HorizDim, VertDim});
+   Array2DReal Data(FieldName + "_data", NEntities, NVert);
+   TestField->attachData<Array2DReal>(Data);
+   return Data;
+}
+
+//------------------------------------------------------------------------------
+// Sets every entry of a 2D field from a function of the entity and layer
+void setTestField(Array2DReal &Data, std::function<Real(I4, I4)> ValueFunc) {
+   auto DataH = createHostMirrorCopy(Data);
+   for (I4 I = 0; I < Data.extent_int(0); ++I)
+      for (I4 K = 0; K < Data.extent_int(1); ++K)
+         DataH(I, K) = ValueFunc(I, K);
+   deepCopy(Data, DataH);
+}
+
+//------------------------------------------------------------------------------
+// Checks a time-mean output against expected values over the layers
+// [KMin(I), KMax(I)] of the owned entities, to a relative tolerance
+bool checkTimeMean(const std::string &TestName, const std::string &OutputName,
+                   I4 NOwned, std::function<I4(I4)> KMin,
+                   std::function<I4(I4)> KMax,
+                   std::function<Real(I4, I4)> Expected, Real RelTol) {
+   auto ResultH = createHostMirrorCopy(
+       Field::get(OutputName)->getDataArray<Array2DReal>());
+   bool Passed = true;
+   for (I4 I = 0; I < NOwned && Passed; ++I) {
+      for (I4 K = KMin(I); K <= KMax(I); ++K) {
+         const Real Exp   = Expected(I, K);
+         const Real Scale = std::max(std::abs(Exp), static_cast<Real>(1));
+         if (std::abs(ResultH(I, K) - Exp) > RelTol * Scale) {
+            Passed = false;
+            LOG_ERROR("  {} at ({}, {}): expected {}, got {}", OutputName, I, K,
+                      Exp, ResultH(I, K));
+            break;
+         }
+      }
+   }
+   reportTest(TestName, Passed);
+   return Passed;
+}
+
+//------------------------------------------------------------------------------
+// Verifies the mass-weighted time mean over a period in which the
+// pseudo-thickness changes from sample to sample:
+//   - a cell field is weighted by the cell pseudo-thickness
+//   - an edge field is weighted by the mean pseudo-thickness of its cells
+//   - an edge velocity that names a flux thickness is weighted by it, so the
+//     mean velocity times the mean flux thickness is the mean transport even
+//     when the flux thickness differs from the mean of the cells
+//   - fields marked as per unit area and interface fields get the plain mean
+//   - cell_methods records the weight
+void testTimeMeanOpWeighted(const MachEnv *Env, const HorzMesh *Mesh,
+                            const VertCoord *VCoord, Clock *ModelClock) {
+
+   const int NumSteps        = 4;
+   TimeInterval StepInterval = ModelClock->getTimeStep();
+   R8 StepSeconds;
+   StepInterval.get(StepSeconds, TimeUnits::Seconds);
+   const R8 PeriodSeconds = StepSeconds * NumSteps;
+   TimeInterval PeriodInterval(PeriodSeconds, TimeUnits::Seconds);
+   const std::string PeriodLabel =
+       std::to_string(static_cast<int>(PeriodSeconds)) + "seconds";
+   const Real RelTol = std::is_same_v<Real, float> ? 1.0e-5 : 1.0e-12;
+
+   const I4 NVert = VCoord->NVertLayers;
+   ThicknessDriver Thick(VCoord);
+
+   // Values of the test fields at each step
+   auto CellValue = [](int S, I4 I, I4 K) -> Real {
+      return 10.0_Real + static_cast<Real>(S * ((I + 2 * K) % 4));
+   };
+   auto EdgeValue = [](int S, I4 I, I4 K) -> Real {
+      return 1.0_Real + static_cast<Real>(S * ((I + K) % 3));
+   };
+   auto VelValue = [](int S, I4 I, I4 K) -> Real {
+      return -1.0_Real + 0.5_Real * static_cast<Real>(S * ((I + K) % 5));
+   };
+   // An upwind-like flux thickness: that of the first cell on the edge
+   auto FluxThick = [&](int S, I4 IEdge, I4 K) -> Real {
+      return Thick.at(S, Mesh->CellsOnEdgeH(IEdge, 0), K);
+   };
+   auto MeanThick = [&](int S, I4 IEdge, I4 K) -> Real {
+      return 0.5_Real * (Thick.at(S, Mesh->CellsOnEdgeH(IEdge, 0), K) +
+                         Thick.at(S, Mesh->CellsOnEdgeH(IEdge, 1), K));
+   };
+
+   // Test fields
+   Array2DReal CellData = createWeightedTestField(
+       "TestWTMCell", "NCells", "NVertLayers", Mesh->NCellsSize, NVert);
+   Array2DReal EdgeData = createWeightedTestField(
+       "TestWTMEdge", "NEdges", "NVertLayers", Mesh->NEdgesSize, NVert);
+   Array2DReal FluxData = createWeightedTestField(
+       "TestWTMFluxThick", "NEdges", "NVertLayers", Mesh->NEdgesSize, NVert);
+   Field::get("TestWTMFluxThick")->setTimeMeanWeight(Field::NoTimeMeanWeight);
+   Array2DReal VelData = createWeightedTestField(
+       "TestWTMVel", "NEdges", "NVertLayers", Mesh->NEdgesSize, NVert);
+   Field::get("TestWTMVel")->setTimeMeanWeight("TestWTMFluxThick");
+   Array2DReal AreaData = createWeightedTestField(
+       "TestWTMPerArea", "NCells", "NVertLayers", Mesh->NCellsSize, NVert);
+   Field::get("TestWTMPerArea")->setTimeMeanWeight(Field::NoTimeMeanWeight);
+   Array2DReal IntfData =
+       createWeightedTestField("TestWTMInterface", "NCells", "NVertLayersP1",
+                               Mesh->NCellsSize, VCoord->NVertLayersP1);
+
+   const std::vector<std::string> FieldNames = {
+       "TestWTMCell", "TestWTMEdge",    "TestWTMFluxThick",
+       "TestWTMVel",  "TestWTMPerArea", "TestWTMInterface"};
+
+   Config OpConfig = makeOpConfig(opParam("Period", PeriodLabel),
+                                  opParam("Weighting", std::string("Mass")));
+   TimeInstant StartTime = ModelClock->getCurrentTime();
+   Alarm PeriodAlarm("TestPeriodAlarmWeighted", PeriodInterval, StartTime);
+   std::vector<std::unique_ptr<AnalysisOperator>> Ops;
+   for (const auto &Name : FieldNames) {
+      Ops.push_back(AnalysisOpFactory::createOp("TimeMean", {Name}, OpConfig));
+      Ops.back()->initialize(Env, Mesh, VCoord, Config{});
+      Ops.back()->setPeriodAlarm(&PeriodAlarm);
+   }
+
+   for (int S = 0; S < NumSteps; ++S) {
+      Thick.set(S);
+      setTestField(CellData, [&](I4 I, I4 K) { return CellValue(S, I, K); });
+      setTestField(EdgeData, [&](I4 I, I4 K) { return EdgeValue(S, I, K); });
+      setTestField(VelData, [&](I4 I, I4 K) { return VelValue(S, I, K); });
+      setTestField(AreaData, [&](I4 I, I4 K) { return CellValue(S, I, K); });
+      setTestField(IntfData, [&](I4 I, I4 K) { return CellValue(S, I, K); });
+      // The flux thickness is only defined where both cells are active
+      setTestField(FluxData, [&](I4 I, I4 K) {
+         const bool Active = I < Mesh->NEdgesOwned &&
+                             K >= VCoord->MinLayerEdgeBotH(I) &&
+                             K <= VCoord->MaxLayerEdgeTopH(I);
+         return Active ? FluxThick(S, I, K) : FillValueReal;
+      });
+
+      ModelClock->advance();
+      TimeInstant CurrentTime = ModelClock->getCurrentTime();
+      PeriodAlarm.updateStatus(CurrentTime);
+      for (auto &Op : Ops)
+         Op->compute(CurrentTime);
+   }
+   Thick.restore();
+
+   // Expected weighted and plain means over the steps
+   auto WeightedMean = [&](std::function<Real(int)> Weight,
+                           std::function<Real(int)> Value) {
+      Real SumW = 0, SumWX = 0;
+      for (int S = 0; S < NumSteps; ++S) {
+         SumW += Weight(S);
+         SumWX += Weight(S) * Value(S);
+      }
+      return SumWX / SumW;
+   };
+   auto PlainMean = [&](std::function<Real(int)> Value) {
+      Real Sum = 0;
+      for (int S = 0; S < NumSteps; ++S)
+         Sum += Value(S);
+      return Sum / NumSteps;
+   };
+
+   auto CellKMin            = [&](I4 I) { return VCoord->MinLayerCellH(I); };
+   auto CellKMax            = [&](I4 I) { return VCoord->MaxLayerCellH(I); };
+   auto EdgeKMin            = [&](I4 I) { return VCoord->MinLayerEdgeBotH(I); };
+   auto EdgeKMax            = [&](I4 I) { return VCoord->MaxLayerEdgeTopH(I); };
+   const std::string Suffix = "_TimeMean" + PeriodLabel;
+
+   checkTimeMean(
+       "TimeMeanOp weighted: cell layers", "TestWTMCell" + Suffix,
+       Mesh->NCellsOwned, CellKMin, CellKMax,
+       [&](I4 I, I4 K) {
+          return WeightedMean([&](int S) { return Thick.at(S, I, K); },
+                              [&](int S) { return CellValue(S, I, K); });
+       },
+       RelTol);
+
+   checkTimeMean(
+       "TimeMeanOp weighted: edge layers", "TestWTMEdge" + Suffix,
+       Mesh->NEdgesOwned, EdgeKMin, EdgeKMax,
+       [&](I4 I, I4 K) {
+          return WeightedMean([&](int S) { return MeanThick(S, I, K); },
+                              [&](int S) { return EdgeValue(S, I, K); });
+       },
+       RelTol);
+
+   checkTimeMean(
+       "TimeMeanOp weighted: velocity by flux thickness", "TestWTMVel" + Suffix,
+       Mesh->NEdgesOwned, EdgeKMin, EdgeKMax,
+       [&](I4 I, I4 K) {
+          return WeightedMean([&](int S) { return FluxThick(S, I, K); },
+                              [&](int S) { return VelValue(S, I, K); });
+       },
+       RelTol);
+
+   checkTimeMean(
+       "TimeMeanOp weighted: flux thickness unweighted",
+       "TestWTMFluxThick" + Suffix, Mesh->NEdgesOwned, EdgeKMin, EdgeKMax,
+       [&](I4 I, I4 K) {
+          return PlainMean([&](int S) { return FluxThick(S, I, K); });
+       },
+       RelTol);
+
+   checkTimeMean(
+       "TimeMeanOp weighted: per-unit-area field unweighted",
+       "TestWTMPerArea" + Suffix, Mesh->NCellsOwned, CellKMin, CellKMax,
+       [&](I4 I, I4 K) {
+          return PlainMean([&](int S) { return CellValue(S, I, K); });
+       },
+       RelTol);
+
+   checkTimeMean(
+       "TimeMeanOp weighted: interface field unweighted",
+       "TestWTMInterface" + Suffix, Mesh->NCellsOwned, CellKMin,
+       [&](I4 I) { return VCoord->MaxLayerCellH(I) + 1; },
+       [&](I4 I, I4 K) {
+          return PlainMean([&](int S) { return CellValue(S, I, K); });
+       },
+       RelTol);
+
+   // The mean transport is recovered from the mean velocity and the mean
+   // flux thickness
+   {
+      auto FluxH = createHostMirrorCopy(
+          Field::get("TestWTMFluxThick" + Suffix)->getDataArray<Array2DReal>());
+      checkTimeMean(
+          "TimeMeanOp weighted: mean transport recovered",
+          "TestWTMVel" + Suffix, Mesh->NEdgesOwned, EdgeKMin, EdgeKMax,
+          [&](I4 I, I4 K) {
+             // Expected velocity is the mean transport over the mean thickness
+             Real Transport = PlainMean(
+                 [&](int S) { return FluxThick(S, I, K) * VelValue(S, I, K); });
+             return Transport / FluxH(I, K);
+          },
+          RelTol);
+   }
+
+   // Inactive layers keep their fill value
+   {
+      auto CellH = createHostMirrorCopy(
+          Field::get("TestWTMCell" + Suffix)->getDataArray<Array2DReal>());
+      bool Passed = true;
+      for (I4 I = 0; I < Mesh->NCellsOwned && Passed; ++I)
+         for (I4 K = 0; K < NVert; ++K)
+            if ((K < VCoord->MinLayerCellH(I) ||
+                 K > VCoord->MaxLayerCellH(I)) &&
+                CellH(I, K) != FillValueReal) {
+               Passed = false;
+               LOG_ERROR("  inactive layer ({}, {}) is {}", I, K, CellH(I, K));
+               break;
+            }
+      reportTest("TimeMeanOp weighted: inactive layers keep fill value",
+                 Passed);
+   }
+
+   // The cell methods record the weight
+   checkOutputMetadata("TimeMeanOp weighted: cell layers",
+                       "TestWTMCell" + Suffix, TestUnits, TestStdName,
+                       "time: mean (comment: weighted by pseudo-thickness)");
+   checkOutputMetadata("TimeMeanOp weighted: velocity", "TestWTMVel" + Suffix,
+                       TestUnits, TestStdName,
+                       "time: mean (comment: weighted by TestWTMFluxThick)");
+   checkOutputMetadata("TimeMeanOp weighted: per-unit-area field",
+                       "TestWTMPerArea" + Suffix, TestUnits, TestStdName,
+                       "time: mean");
+   checkOutputMetadata("TimeMeanOp weighted: interface field",
+                       "TestWTMInterface" + Suffix, TestUnits, TestStdName,
+                       "time: mean");
+}
+
+//------------------------------------------------------------------------------
+// Verifies that a weighted time mean survives a restart in the middle of a
+// period. As in the system test of the unweighted restart, the restart is
+// simulated in memory: the checkpoint Fields of an interrupted source
+// operator (_AccumSum, _NumAccum and _WeightSum) are copied into a fresh
+// operator before applyRestartState(). The restarted mean must match an
+// uninterrupted one. A restart that lacks the sum of the weights must be
+// detected, since applyRestartState() then aborts.
+void testTimeMeanOpWeightedRestart(const MachEnv *Env, const HorzMesh *Mesh,
+                                   const VertCoord *VCoord, Clock *ModelClock) {
+
+   const int NumSteps        = 4;
+   const int SplitStep       = 2;
+   TimeInterval StepInterval = ModelClock->getTimeStep();
+   R8 StepSeconds;
+   StepInterval.get(StepSeconds, TimeUnits::Seconds);
+   const R8 PeriodSeconds = StepSeconds * NumSteps;
+   TimeInterval PeriodInterval(PeriodSeconds, TimeUnits::Seconds);
+   const std::string PeriodLabel =
+       std::to_string(static_cast<int>(PeriodSeconds)) + "seconds";
+   const std::string Suffix = "_TimeMean" + PeriodLabel;
+   const Real RelTol        = std::is_same_v<Real, float> ? 1.0e-5 : 1.0e-12;
+
+   const I4 NVert = VCoord->NVertLayers;
+   ThicknessDriver Thick(VCoord);
+   auto Value = [](int S, I4 I, I4 K) -> Real {
+      return 10.0_Real + static_cast<Real>(S * ((I + 2 * K) % 4));
+   };
+
+   // Reference, interrupted source, restarted destination and a destination
+   // restarted without the sum of the weights
+   const std::vector<std::string> Names = {"TestWTMRstRef", "TestWTMRstSrc",
+                                           "TestWTMRstDst", "TestWTMRstMiss"};
+   std::vector<Array2DReal> Data;
+   std::vector<std::unique_ptr<AnalysisOperator>> Ops;
+   Config OpConfig = makeOpConfig(opParam("Period", PeriodLabel),
+                                  opParam("Weighting", std::string("Mass")));
+   TimeInstant StartTime = ModelClock->getCurrentTime();
+   Alarm PeriodAlarm("TestPeriodAlarmWeightedRst", PeriodInterval, StartTime);
+   for (const auto &Name : Names) {
+      Data.push_back(createWeightedTestField(Name, "NCells", "NVertLayers",
+                                             Mesh->NCellsSize, NVert));
+      Ops.push_back(AnalysisOpFactory::createOp("TimeMean", {Name}, OpConfig));
+      Ops.back()->initialize(Env, Mesh, VCoord, Config{});
+      Ops.back()->setPeriodAlarm(&PeriodAlarm);
+   }
+   auto &RefOp  = Ops[0];
+   auto &SrcOp  = Ops[1];
+   auto &DstOp  = Ops[2];
+   auto &MissOp = Ops[3];
+
+   for (int S = 0; S < NumSteps; ++S) {
+      if (S == SplitStep) {
+         // Restart: copy the source's checkpoint into the destinations
+         const std::string Src = Names[1] + Suffix;
+         for (const std::string Dst : {Names[2] + Suffix, Names[3] + Suffix}) {
+            deepCopy(
+                Field::get(Dst + "_AccumSum")->getDataArray<Array2DReal>(),
+                Field::get(Src + "_AccumSum")->getDataArray<Array2DReal>());
+            Field::get(Dst + "_NumAccum")->getDataArray<HostArray1DI4>()(0) =
+                Field::get(Src + "_NumAccum")->getDataArray<HostArray1DI4>()(0);
+         }
+         deepCopy(Field::get(Names[2] + Suffix + "_WeightSum")
+                      ->getDataArray<Array2DReal>(),
+                  Field::get(Src + "_WeightSum")->getDataArray<Array2DReal>());
+         // A restart without the sum of the weights is detected; the
+         // destination that has it restarts
+         auto *DstTimeMean =
+             dynamic_cast<TimeMeanOp<Array2DReal> *>(DstOp.get());
+         auto *MissTimeMean =
+             dynamic_cast<TimeMeanOp<Array2DReal> *>(MissOp.get());
+         reportTest("TimeMeanOp weighted restart: weight sum detected",
+                    DstTimeMean && DstTimeMean->hasRestartWeightSum());
+         reportTest("TimeMeanOp weighted restart: missing weight sum detected",
+                    MissTimeMean && !MissTimeMean->hasRestartWeightSum());
+         DstOp->applyRestartState();
+      }
+
+      Thick.set(S);
+      for (auto &D : Data)
+         setTestField(D, [&](I4 I, I4 K) { return Value(S, I, K); });
+
+      ModelClock->advance();
+      TimeInstant CurrentTime = ModelClock->getCurrentTime();
+      PeriodAlarm.updateStatus(CurrentTime);
+      RefOp->compute(CurrentTime);
+      if (S < SplitStep) {
+         SrcOp->compute(CurrentTime);
+      } else {
+         DstOp->compute(CurrentTime);
+      }
+   }
+   Thick.restore();
+
+   auto WeightedMean = [&](I4 I, I4 K) {
+      Real SumW = 0, SumWX = 0;
+      for (int S = 0; S < NumSteps; ++S) {
+         SumW += Thick.at(S, I, K);
+         SumWX += Thick.at(S, I, K) * Value(S, I, K);
+      }
+      return SumWX / SumW;
+   };
+   auto CellKMin = [&](I4 I) { return VCoord->MinLayerCellH(I); };
+   auto CellKMax = [&](I4 I) { return VCoord->MaxLayerCellH(I); };
+
+   checkTimeMean(
+       "TimeMeanOp weighted restart: uninterrupted mean", Names[0] + Suffix,
+       Mesh->NCellsOwned, CellKMin, CellKMax,
+       [&](I4 I, I4 K) { return WeightedMean(I, K); }, RelTol);
+   checkTimeMean(
+       "TimeMeanOp weighted restart: restarted mean", Names[2] + Suffix,
+       Mesh->NCellsOwned, CellKMin, CellKMax,
+       [&](I4 I, I4 K) { return WeightedMean(I, K); }, RelTol);
+}
+
+//------------------------------------------------------------------------------
 // Test TimeMeanOp with all array types
 void testTimeMeanOp(const MachEnv *Env, const HorzMesh *Mesh,
                     const VertCoord *VCoord, Clock *ModelClock) {
@@ -1662,6 +2101,10 @@ void testTimeMeanOp(const MachEnv *Env, const HorzMesh *Mesh,
    testTimeMeanOpSamplingInterval(Env, Mesh, VCoord, ModelClock);
 
    testTimeMeanOpSamplingPerDay(Env, Mesh, VCoord, ModelClock);
+
+   testTimeMeanOpWeighted(Env, Mesh, VCoord, ModelClock);
+
+   testTimeMeanOpWeightedRestart(Env, Mesh, VCoord, ModelClock);
 }
 
 //------------------------------------------------------------------------------
@@ -1717,8 +2160,8 @@ void testScalarMultiplyOpType(const std::string &TypeName, const MachEnv *Env,
    bool Passed = true;
    if constexpr (Rank == 1) {
       for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
-         if (std::abs(static_cast<Real>(ResultHost(i)) -
-                      static_cast<Real>(ExpectedValue)) >
+         if (Math::abs(static_cast<Real>(ResultHost(i)) -
+                       static_cast<Real>(ExpectedValue)) >
              static_cast<Real>(Helper::getTolerance())) {
             Passed = false;
             break;
@@ -1728,8 +2171,8 @@ void testScalarMultiplyOpType(const std::string &TypeName, const MachEnv *Env,
       for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
          for (I4 j = VCoord->MinLayerCellH(i); j <= VCoord->MaxLayerCellH(i);
               ++j) {
-            if (std::abs(static_cast<Real>(ResultHost(i, j)) -
-                         static_cast<Real>(ExpectedValue)) >
+            if (Math::abs(static_cast<Real>(ResultHost(i, j)) -
+                          static_cast<Real>(ExpectedValue)) >
                 static_cast<Real>(Helper::getTolerance())) {
                Passed = false;
                break;
@@ -1743,8 +2186,8 @@ void testScalarMultiplyOpType(const std::string &TypeName, const MachEnv *Env,
          for (I4 j = 0; j < Mesh->NCellsOwned; ++j) {
             for (I4 k = VCoord->MinLayerCellH(j); k <= VCoord->MaxLayerCellH(j);
                  ++k) {
-               if (std::abs(static_cast<Real>(ResultHost(i, j, k)) -
-                            static_cast<Real>(ExpectedValue)) >
+               if (Math::abs(static_cast<Real>(ResultHost(i, j, k)) -
+                             static_cast<Real>(ExpectedValue)) >
                    static_cast<Real>(Helper::getTolerance())) {
                   Passed = false;
                   break;
@@ -1851,8 +2294,8 @@ void testBinaryMultiplyOpSameRank(const std::string &TypeName,
    bool Passed = true;
    if constexpr (Rank == 1) {
       for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
-         if (std::abs(static_cast<Real>(ResultHost(i)) -
-                      static_cast<Real>(ExpectedValue)) >
+         if (Math::abs(static_cast<Real>(ResultHost(i)) -
+                       static_cast<Real>(ExpectedValue)) >
              static_cast<Real>(Helper::getTolerance())) {
             Passed = false;
             break;
@@ -1862,8 +2305,8 @@ void testBinaryMultiplyOpSameRank(const std::string &TypeName,
       for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
          for (I4 j = VCoord->MinLayerCellH(i); j <= VCoord->MaxLayerCellH(i);
               ++j) {
-            if (std::abs(static_cast<Real>(ResultHost(i, j)) -
-                         static_cast<Real>(ExpectedValue)) >
+            if (Math::abs(static_cast<Real>(ResultHost(i, j)) -
+                          static_cast<Real>(ExpectedValue)) >
                 static_cast<Real>(Helper::getTolerance())) {
                Passed = false;
                break;
@@ -1877,8 +2320,8 @@ void testBinaryMultiplyOpSameRank(const std::string &TypeName,
          for (I4 j = 0; j < Mesh->NCellsOwned; ++j) {
             for (I4 k = VCoord->MinLayerCellH(j); k <= VCoord->MaxLayerCellH(j);
                  ++k) {
-               if (std::abs(static_cast<Real>(ResultHost(i, j, k)) -
-                            static_cast<Real>(ExpectedValue)) >
+               if (Math::abs(static_cast<Real>(ResultHost(i, j, k)) -
+                             static_cast<Real>(ExpectedValue)) >
                    static_cast<Real>(Helper::getTolerance())) {
                   Passed = false;
                   break;
@@ -1961,8 +2404,8 @@ void testBinaryMultiplyOpVerticalExpansion(const std::string &TypeName,
    for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
       for (I4 j = VCoord->MinLayerCellH(i); j <= VCoord->MaxLayerCellH(i);
            ++j) {
-         if (std::abs(static_cast<Real>(ResultHost(i, j)) -
-                      static_cast<Real>(ExpectedValue)) >
+         if (Math::abs(static_cast<Real>(ResultHost(i, j)) -
+                       static_cast<Real>(ExpectedValue)) >
              static_cast<Real>(Helper2D::getTolerance())) {
             Passed = false;
             LOG_ERROR("  At ({}, {}): Expected {}, Got {}", i, j,
@@ -2060,7 +2503,7 @@ void testPrefixSumOpType(const std::string &TypeName, const MachEnv *Env,
          // Inclusive forward sum: Output[k] = sum(1..k+1) = (k+1)(k+2)/2
          Real Expected = static_cast<Real>((k + 1) * (k + 2)) / 2.0;
          Real Computed = static_cast<Real>(FwdResultHost(k));
-         if (std::abs(Computed - Expected) >
+         if (Math::abs(Computed - Expected) >
              static_cast<Real>(Helper::getTolerance())) {
             FwdPassed = false;
             LOG_ERROR("  1D forward at {}: Expected {}, Got {}", k, Expected,
@@ -2102,7 +2545,7 @@ void testPrefixSumOpType(const std::string &TypeName, const MachEnv *Env,
             Expected += static_cast<Real>(j + 1);
          }
          Real Computed = static_cast<Real>(RevResultHost(k));
-         if (std::abs(Computed - Expected) >
+         if (Math::abs(Computed - Expected) >
              static_cast<Real>(Helper::getTolerance())) {
             RevPassed = false;
             LOG_ERROR("  1D reverse at {}: Expected {}, Got {}", k, Expected,
@@ -2161,7 +2604,7 @@ void testPrefixSumOpType(const std::string &TypeName, const MachEnv *Env,
 
             Real Computed = static_cast<Real>(ResultHost(i, j));
 
-            if (std::abs(Computed - Expected) >
+            if (Math::abs(Computed - Expected) >
                 static_cast<Real>(Helper::getTolerance())) {
                Passed = false;
                LOG_ERROR("  At bin {} level {}: Expected {}, Got {}", i, j,
@@ -2294,7 +2737,7 @@ void testPrefixSumOpWithBCType(const std::string &TypeName, const MachEnv *Env,
 
          Real Computed = static_cast<Real>(ResultHost(i, k));
 
-         if (std::abs(Computed - Expected) >
+         if (Math::abs(Computed - Expected) >
              static_cast<Real>(Helper::getTolerance())) {
             Passed = false;
             LOG_ERROR("  At bin {} level {}: Expected {}, Got {}", i, k,
@@ -2348,8 +2791,8 @@ void testCoordinateBinningOp(const MachEnv *Env, const HorzMesh *Mesh,
 
    // Create latitude-like distribution: map global cell ID to latitude
    for (I4 i = 0; i < Mesh->NCellsOwned; ++i) {
-      Real Fraction = static_cast<Real>(CellIDH(i) - 1) /
-                      static_cast<Real>(Mesh->NCellsGlobal - 1);
+      Real Fraction   = static_cast<Real>(CellIDH(i) - 1) /
+                        static_cast<Real>(Mesh->NCellsGlobal - 1);
       TestDataHost(i) = -90.0 + Fraction * 180.0; // -90 to +90
    }
    deepCopy(TestData, TestDataHost);
@@ -2493,7 +2936,7 @@ void testBinnedAccumulatorOp(const MachEnv *Env, const HorzMesh *Mesh,
          Real Expected = static_cast<Real>(GlobalCounts[bin][k]) * 1.0;
          Real Computed = ResultHost(bin, k);
 
-         if (std::abs(Computed - Expected) > 1.0e-8) {
+         if (Math::abs(Computed - Expected) > 1.0e-8) {
             Passed = false;
             LOG_ERROR("  Bin {}, Layer {}: Expected {}, Got {}", bin, k,
                       Expected, Computed);
@@ -2723,8 +3166,8 @@ void testPseudoToGeometricOpType(const std::string &TypeName,
              static_cast<ScalarT>(RhoSw * SpecVolVal * PseudoVal);
          ScalarT Computed = ResultHost(i);
 
-         if (std::abs(static_cast<Real>(Computed) -
-                      static_cast<Real>(Expected)) /
+         if (Math::abs(static_cast<Real>(Computed) -
+                       static_cast<Real>(Expected)) /
                  static_cast<Real>(Expected) >
              Tolerance) {
             Passed = false;
@@ -2746,8 +3189,8 @@ void testPseudoToGeometricOpType(const std::string &TypeName,
                 static_cast<ScalarT>(RhoSw * SpecVolVal * PseudoVal);
             ScalarT Computed = ResultHost(i, k);
 
-            if (std::abs(static_cast<Real>(Computed) -
-                         static_cast<Real>(Expected)) /
+            if (Math::abs(static_cast<Real>(Computed) -
+                          static_cast<Real>(Expected)) /
                     static_cast<Real>(Expected) >
                 Tolerance) {
                Passed = false;
@@ -2774,8 +3217,8 @@ void testPseudoToGeometricOpType(const std::string &TypeName,
                    static_cast<ScalarT>(RhoSw * SpecVolVal * PseudoVal);
                ScalarT Computed = ResultHost(i, j, k);
 
-               if (std::abs(static_cast<Real>(Computed) -
-                            static_cast<Real>(Expected)) /
+               if (Math::abs(static_cast<Real>(Computed) -
+                             static_cast<Real>(Expected)) /
                        static_cast<Real>(Expected) >
                    Tolerance) {
                   Passed = false;
@@ -2905,8 +3348,8 @@ void testExtractRegionOpType(const std::string &TypeName, const MachEnv *Env,
             Expected = InputHost(i);
          }
 
-         Real RelErr = std::abs(static_cast<Real>(Computed - Expected)) /
-                       std::abs(static_cast<Real>(Expected));
+         Real RelErr = Math::abs(static_cast<Real>(Computed - Expected)) /
+                       Math::abs(static_cast<Real>(Expected));
          if (RelErr > Tol) {
             Passed = false;
             LOG_ERROR("  1D mismatch at cell {}: Mask={}, Expected {}, Got {}, "
@@ -2935,8 +3378,8 @@ void testExtractRegionOpType(const std::string &TypeName, const MachEnv *Env,
                Expected = InputHost(i, k);
             }
 
-            Real RelErr = std::abs(static_cast<Real>(Computed - Expected)) /
-                          std::abs(static_cast<Real>(Expected));
+            Real RelErr = Math::abs(static_cast<Real>(Computed - Expected)) /
+                          Math::abs(static_cast<Real>(Expected));
             if (RelErr > Tol) {
                Passed = false;
                LOG_ERROR("  2D mismatch at cell {}, layer {}: Mask={}, "
@@ -2969,8 +3412,8 @@ void testExtractRegionOpType(const std::string &TypeName, const MachEnv *Env,
                   Expected = InputHost(i, j, k);
                }
 
-               Real RelErr = std::abs(static_cast<Real>(Computed - Expected)) /
-                             std::abs(static_cast<Real>(Expected));
+               Real RelErr = Math::abs(static_cast<Real>(Computed - Expected)) /
+                             Math::abs(static_cast<Real>(Expected));
                if (RelErr > Tol) {
                   Passed = false;
                   LOG_ERROR("  3D mismatch at i={}, cell {}, layer {}: "
@@ -3100,8 +3543,8 @@ void testHorzMeanOp(const MachEnv *Env, const HorzMesh *Mesh,
 
       Real Expected = (GlobalDen != 0.0) ? (GlobalNum / GlobalDen) : 0.0;
       Real Computed = ResultHost(k);
-      Real Err      = std::abs(Computed - Expected);
-      if (Err > Tol * (1.0 + std::abs(Expected))) {
+      Real Err      = Math::abs(Computed - Expected);
+      if (Err > Tol * (1.0 + Math::abs(Expected))) {
          Passed = false;
          LOG_ERROR("  HorzMean (unmasked) mismatch at level {}: "
                    "Expected {}, Got {}",
@@ -3111,7 +3554,7 @@ void testHorzMeanOp(const MachEnv *Env, const HorzMesh *Mesh,
    }
 
    // Explicitly confirm the fully-zeroed level yielded the guarded zero.
-   if (Passed && std::abs(ResultHost(ZeroLevel)) > Tol) {
+   if (Passed && Math::abs(ResultHost(ZeroLevel)) > Tol) {
       Passed = false;
       LOG_ERROR("  HorzMean zero-denominator guard failed at level {}: Got {}",
                 ZeroLevel, ResultHost(ZeroLevel));
@@ -3190,8 +3633,8 @@ void testHorzMeanOp(const MachEnv *Env, const HorzMesh *Mesh,
 
       Real Expected = (GlobalDen != 0.0) ? (GlobalNum / GlobalDen) : 0.0;
       Real Computed = ResultHost2(k);
-      Real Err      = std::abs(Computed - Expected);
-      if (Err > Tol * (1.0 + std::abs(Expected))) {
+      Real Err      = Math::abs(Computed - Expected);
+      if (Err > Tol * (1.0 + Math::abs(Expected))) {
          Passed2 = false;
          LOG_ERROR("  HorzMean (masked) mismatch at level {}: "
                    "Expected {}, Got {}",
@@ -3255,8 +3698,8 @@ void testHorzMeanOp(const MachEnv *Env, const HorzMesh *Mesh,
 
       Real Expected = (GlobalDen != 0.0) ? (GlobalNum / GlobalDen) : 0.0;
       Real Computed = ResultHost3(k);
-      Real Err      = std::abs(Computed - Expected);
-      if (Err > Tol * (1.0 + std::abs(Expected))) {
+      Real Err      = Math::abs(Computed - Expected);
+      if (Err > Tol * (1.0 + Math::abs(Expected))) {
          Passed3 = false;
          LOG_ERROR("  HorzMean (interface) mismatch at level {}: "
                    "Expected {}, Got {}",
@@ -3412,7 +3855,7 @@ void testTransectAccumulatorOp(const MachEnv *Env, const HorzMesh *Mesh,
       Real Computed = ResultHost(k);
       Real Expected = ExpectedPerLayer[k];
 
-      if (std::abs(Computed - Expected) > 1.0e-8) {
+      if (Math::abs(Computed - Expected) > 1.0e-8) {
          Passed = false;
          LOG_ERROR("  Layer {}: Expected {}, Got {}", k, Expected, Computed);
          break;
